@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Heart Particles with Gesture Control</title>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #000;
+            font-family: sans-serif;
+        }
+
+        #container {
+            width: 100%;
+            height: 100%;
+            position: absolute;
+            top: 0;
+            left: 0;
+            z-index: 1;
+        }
+
+        #video-container {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 200px;
+            height: 150px;
+            border-radius: 10px;
+            overflow: hidden;
+            transform: scaleX(-1);
+            z-index: 10;
+            border: 2px solid rgba(255, 255, 255, 0.2);
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+            background: #111;
+        }
+
+        #webcam {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        .loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #fff;
+            font-size: 1.5rem;
+            font-weight: 300;
+            letter-spacing: 2px;
+            z-index: 100;
+            pointer-events: none;
+            transition: opacity 0.5s ease;
+        }
+
+        #fullscreen-btn {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            z-index: 10;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            color: white;
+            padding: 10px 20px;
+            border-radius: 20px;
+            cursor: pointer;
+            backdrop-filter: blur(5px);
+            transition: all 0.3s ease;
+        }
+
+        #fullscreen-btn:hover {
+            background: rgba(255, 255, 255, 0.3);
+            transform: scale(1.05);
+        }
+    </style>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="loading" class="loading">INICIALIZANDO SISTEMA...</div>
+    <button id="fullscreen-btn">PANTALLA COMPLETA</button>
+    <div id="container"></div>
+    <div id="video-container">
+        <video id="webcam" autoplay playsinline></video>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script type="module">
+        import * as THREE from 'three';
+
+        // Configuración y variables globales
+        let scene, camera, renderer, particleSystem;
+        let video, hands, cameraUtils;
+        const container = document.getElementById('container');
+        const loadingEl = document.getElementById('loading');
+
+        // Configuración del sistema de partículas
+        const totalParticles = 45000;
+        let baseHeartSize = 3.5;
+        let currentHeartSize = baseHeartSize;
+        let targetHeartSize = baseHeartSize;
+
+        // Parámetros de morphing e interactividad
+        let morphProgress = 0;
+        let time = 0;
+        let lastHandTime = Date.now();
+        let handPresent = false;
+
+        // Paletas de colores dinámicas para las partículas
+        const colorPalettes = [
+            [new THREE.Color(0xff3366), new THREE.Color(0xff99cc), new THREE.Color(0xff0033)], // Rosa/Rojo
+            [new THREE.Color(0x330066), new THREE.Color(0x9900cc), new THREE.Color(0xff00ff)], // Púrpura/Neón
+            [new THREE.Color(0x00ffff), new THREE.Color(0x00ff99), new THREE.Color(0x0033ff)], // Cyan/Azul
+            [new THREE.Color(0xff6600), new THREE.Color(0xffcc00), new THREE.Color(0xff3300)]  // Fuego/Oro
+        ];
+        let currentPaletteIndex = 0;
+
+        // Fórmulas matemáticas para la geometría del corazón
+        function getHeartPoint(t, size) {
+            const x = size * 16 * Math.pow(Math.sin(t), 3);
+            const y = size * (13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t));
+            return new THREE.Vector3(x * 0.1, y * 0.1, 0);
+        }
+
+        // Inicialización de la escena 3D
+        function initThree() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.015);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 12;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.appendChild(renderer.domElement);
+
+            createParticleSystem();
+
+            window.addEventListener('resize', onWindowResize);
+            animate();
+        }
+
+        // Generación de la geometría de partículas
+        function createParticleSystem() {
+            const geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(totalParticles * 3);
+            const targetPositions = new Float32Array(totalParticles * 3);
+            const colors = new Float32Array(totalParticles * 3);
+            const sizes = new Float32Array(totalParticles);
+            const customData = new Float32Array(totalParticles * 3); // [fase, velocidad, id_grupo]
+
+            const palette = colorPalettes[currentPaletteIndex];
+
+            for (let i = 0; i < totalParticles; i++) {
+                // Estado inicial: Distribución aleatoria (Explosión esférica)
+                const u = Math.random();
+                const v = Math.random();
+                const theta = u * 2.0 * Math.PI;
+                const phi = Math.acos(2.0 * v - 1.0);
+                const r = 5.0 + Math.random() * 5.0;
+
+                positions[i*3] = r * Math.sin(phi) * Math.cos(theta);
+                positions[i*3+1] = r * Math.sin(phi) * Math.sin(theta);
+                positions[i*3+2] = r * Math.cos(phi);
+
+                // Configuración de la trayectoria matemática del corazón
+                const t = Math.random() * Math.PI * 2;
+                const heartPoint = getHeartPoint(t, baseHeartSize);
+                
+                // Dispersión controlada interna en el volumen del corazón
+                const noise = 0.4;
+                targetPositions[i*3] = heartPoint.x + (Math.random() - 0.5) * noise;
+                targetPositions[i*3+1] = heartPoint.y + (Math.random() - 0.5) * noise;
+                targetPositions[i*3+2] = (Math.random() - 0.5) * noise * 3;
+
+                // Asignación de colores desde la paleta seleccionada
+                const mixedColor = palette[Math.floor(Math.random() * palette.length)];
+                colors[i*3] = mixedColor.r;
+                colors[i*3+1] = mixedColor.g;
+                colors[i*3+2] = mixedColor.b;
+
+                sizes[i] = 1.0 + Math.random() * 2.5;
+
+                // Dinámicas individuales por partícula
+                customData[i*3] = Math.random() * Math.PI * 2; // Fase inicial
+                customData[i*3+1] = 0.1 + Math.random() * 0.4;  // Velocidad de oscilación
+                customData[i*3+2] = Math.random();             // Factor de ruido alterno
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('targetPosition', new THREE.BufferAttribute(targetPositions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+            geometry.setAttribute('customData', new THREE.BufferAttribute(customData, 3));
+
+            // Creación de textura procedural para partículas suaves y difuminadas
+            const canvas = document.createElement('canvas');
+            canvas.width = 16;
+            canvas.height = 16;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(8, 8, 0, 8, 8, 8);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 16, 16);
+            const texture = new THREE.CanvasTexture(canvas);
+
+            const material = new THREE.PointsMaterial({
+                size: 0.06,
+                map: texture,
+                vertexColors: true,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            particleSystem = new THREE.Points(geometry, material);
+            scene.add(particleSystem);
+        }
+
+        // Bucle principal de renderizado y actualización física
+        function animate() {
+            requestAnimationFrame(animate);
+            time += 0.015;
+
+            if (particleSystem) {
+                const geometry = particleSystem.geometry;
+                const positions = geometry.attributes.position.array;
+                const targetPositions = geometry.attributes.targetPosition.array;
+                const customData = geometry.attributes.customData.array;
+                const colors = geometry.attributes.color.array;
+
+                // Suavizado en la transición del tamaño (Interpolación lineal)
+                currentHeartSize += (targetHeartSize - currentHeartSize) * 0.1;
+
+                // Control del estado de la presencia de manos
+                if (Date.now() - lastHandTime > 1000) {
+                    handPresent = false;
+                }
+
+                if (handPresent && morphProgress < 1.0) {
+                    morphProgress += 0.02; // Ensamblar corazón
+                } else if (!handPresent && morphProgress > 0.0) {
+                    morphProgress -= 0.005; // Dispersión lenta por ausencia
+                }
+
+                const palette = colorPalettes[currentPaletteIndex];
+
+                for (let i = 0; i < totalParticles; i++) {
+                    const i3 = i * 3;
+                    const phase = customData[i3] + time * customData[i3+1];
+                    const noiseFactor = customData[i3+2];
+
+                    // Actualizar dinámicamente los objetivos calculando la escala del corazón
+                    const t = (i / totalParticles) * Math.PI * 2;
+                    const hp = getHeartPoint(t, currentHeartSize);
+                    
+                    targetPositions[i3] = hp.x + Math.sin(phase * 2) * 0.15 * noiseFactor;
+                    targetPositions[i3+1] = hp.y + Math.cos(phase * 1.5) * 0.15 * noiseFactor;
+                    targetPositions[i3+2] = Math.sin(phase) * 0.3 * noiseFactor;
+
+                    // Interpolación física entre estado libre y forma del corazón
+                    for (let j = 0; j < 3; j++) {
+                        const idx = i3 + j;
+                        const currentPos = positions[idx];
+                        const targetPos = targetPositions[idx];
+                        
+                        // Dinámica de fluidos simulada por oscilaciones senoidales
+                        const wave = Math.sin(phase + j) * 0.02 * (1.0 - morphProgress);
+                        positions[idx] += (targetPos - currentPos) * (morphProgress * 0.08 + 0.01) + wave;
+                    }
+
+                    // Suavizado dinámico de transiciones cromáticas
+                    if (handPresent) {
+                        const targetColor = palette[i % palette.length];
+                        colors[i3] += (targetColor.r - colors[i3]) * 0.03;
+                        colors[i3+1] += (targetColor.g - colors[i3+1]) * 0.03;
+                        colors[i3+2] += (targetColor.b - colors[i3+2]) * 0.03;
+                    }
+                }
+
+                geometry.attributes.position.needsUpdate = true;
+                geometry.attributes.targetPosition.needsUpdate = true;
+                geometry.attributes.color.needsUpdate = true;
+
+                // Rotaciones orbitales automáticas de la cámara
+                particleSystem.rotation.y = Math.sin(time * 0.2) * 0.2;
+                particleSystem.rotation.x = Math.cos(time * 0.15) * 0.1;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // Configuración de MediaPipe para visión artificial
+        function initMediaPipe() {
+            video = document.getElementById('webcam');
+
+            hands = new Hands({
+                locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+            });
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(onHandResults);
+
+            cameraUtils = new Camera(video, {
+                onFrame: async () => {
+                    await hands.send({ image: video });
+                },
+                width: 640,
+                height: 480
+            });
+
+            cameraUtils.start()
+                .then(() => {
+                    loadingEl.style.opacity = 0;
+                    setTimeout(() => loadingEl.remove(), 500);
+                })
+                .catch(err => {
+                    console.error("Error al acceder a la cámara:", err);
+                    loadingEl.innerText = "ERROR: REQUIERE ACCESO A LA CÁMARA";
+                });
+        }
+
+        // Callback del procesamiento de fotogramas de la mano
+        function onHandResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                handPresent = true;
+                lastHandTime = Date.now();
+
+                const landmarks = results.multiHandLandmarks[0];
+
+                // Puntos clave de control (Punta del pulgar e índice)
+                const thumbTip = landmarks[4];
+                const indexTip = landmarks[8];
+
+                // Cálculo de la distancia euclidiana 3D entre los dedos
+                const dx = thumbTip.x - indexTip.x;
+                const dy = thumbTip.y - indexTip.y;
+                const dz = thumbTip.z - indexTip.z;
+                const distance = Math.sqrt(dx*dx + dy*dy + dz*dz);
+
+                // Mapear la distancia física al tamaño objetivo del corazón en pantalla
+                targetHeartSize = baseHeartSize + (distance * 15.0);
+
+                // Cambio de paleta de colores basado en la posición en el eje Y (Altura de la mano)
+                const handY = landmarks[9].y; // Centro de la mano
+                const paletteIndex = Math.min(Math.floor(handY * colorPalettes.length), colorPalettes.length - 1);
+                
+                if (paletteIndex !== currentPaletteIndex) {
+                    currentPaletteIndex = paletteIndex;
+                }
+            }
+        }
+
+        // Manejador del modo pantalla completa nativo
+        const fullscreenBtn = document.getElementById('fullscreen-btn');
+        fullscreenBtn.addEventListener('click', () => {
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen()
+                    .then(() => fullscreenBtn.innerText = "SALIR DE PANTALLA")
+                    .catch(err => console.error(err));
+            } else {
+                document.exitFullscreen();
+                fullscreenBtn.innerText = "PANTALLA COMPLETA";
+            }
+        });
+
+        // Ejecución inicial del ecosistema
+        initThree();
+        initMediaPipe();
+    </script>
+</body>
+</html>
